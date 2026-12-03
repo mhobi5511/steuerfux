@@ -186,7 +186,16 @@ test("real PostgreSQL transactions: additive migration, payment pairs, RLS and h
       await db.query(`insert into public.invoice_items(invoice_id,user_id,buchhaltung_id,sort_order,title,quantity,unit_price_cents,currency,gross_amount_cents)
         values($1,$2,$3,1,'Test',1,200000,'CHF',200000)`, [draft, user, ch]);
       await db.exec("set role authenticated");
-      await db.query("select public.issue_invoice($1)", [draft]);
+      const firstIssue = await db.query("select public.issue_invoice($1) as number", [draft]);
+      const nextBeforeRetry = (await db.query("select next_invoice_number from public.invoice_settings where buchhaltung_id=$1", [ch])).rows;
+      const [retryOne, retryTwo] = await Promise.all([
+        db.query("select public.issue_invoice($1) as number", [draft]),
+        db.query("select public.issue_invoice($1) as number", [draft])
+      ]);
+      assert.deepEqual(retryOne.rows, firstIssue.rows);
+      assert.deepEqual(retryTwo.rows, firstIssue.rows);
+      assert.deepEqual((await db.query("select next_invoice_number from public.invoice_settings where buchhaltung_id=$1", [ch])).rows, nextBeforeRetry);
+      assert.equal((await db.query("select id from public.invoices where id=$1", [draft])).rows.length, 1);
       assert.deepEqual(await totals(draft), { payments: 0, incomes: 0, received: "0", paid: 0, status: "Ausgestellt" });
       await assert.rejects(db.query("update public.invoices set gross_total_cents=1 where id=$1", [draft]), /unveränderlich/);
       await assert.rejects(db.query("delete from public.invoice_items where invoice_id=$1", [draft]), /unveränderlich/);

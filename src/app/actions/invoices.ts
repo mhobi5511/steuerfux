@@ -29,7 +29,7 @@ import type {
   InvoiceSettings
 } from "@/lib/db-types";
 
-type ActionResult = { rejected?: boolean; success?: string; error?: string; invoiceId?: string; customerId?: string };
+type ActionResult = { rejected?: boolean; success?: string; error?: string; invoiceId?: string; invoiceNumber?: string; customerId?: string; recoveryRequired?: boolean };
 
 async function getInvoiceContext(writable = false) {
   const { supabase, user } = await requireUser();
@@ -250,6 +250,9 @@ export async function saveInvoiceDraft(formData: FormData): Promise<ActionResult
   if (!activeBuchhaltung) return { error: "Keine Buchhaltung ausgewählt." };
 
   const invoiceId = String(formData.get("id") ?? "");
+  if (formData.has("buchhaltung_id") && formData.get("buchhaltung_id") !== activeBuchhaltung.id) return { error: "Die ausgewählte Buchhaltung hat sich geändert. Bitte neu laden." };
+  const requestInvoiceId = String(formData.get("request_invoice_id") ?? "");
+  if (requestInvoiceId && !z.string().uuid().safeParse(requestInvoiceId).success) return { error: "Ungültige Rechnungsanfrage." };
   const currency = String(formData.get("currency") ?? activeBuchhaltung.reporting_currency) as CurrencyCode;
   const issueDate = String(formData.get("issue_date") ?? new Date().toISOString().slice(0, 10));
   const paymentTerm = String(formData.get("payment_term") ?? "1 Monat");
@@ -257,9 +260,8 @@ export async function saveInvoiceDraft(formData: FormData): Promise<ActionResult
   const taxExempt = formData.get("kleinunternehmer") === "true";
   const customerSnapshot = buildCustomerSnapshot(formData);
 
-  if (!customerSnapshot.company_name || !customerSnapshot.street || !customerSnapshot.postal_code || !customerSnapshot.city || !customerSnapshot.country || !customerSnapshot.email) {
-    return { error: "Bitte vollständige Empfängeradresse erfassen." };
-  }
+  if (!customerSnapshot.company_name) return { error: "Bitte Firma oder Namen des Empfängers erfassen." };
+  if (!["EUR", "CHF"].includes(currency) || !/^\d{4}-\d{2}-\d{2}$/.test(issueDate) || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) return { error: "Bitte gültige Rechnungsdaten erfassen." };
 
   const invoiceSettings = await ensureInvoiceSettings(
     supabase,
@@ -267,19 +269,15 @@ export async function saveInvoiceDraft(formData: FormData): Promise<ActionResult
     activeBuchhaltung.id,
     activeBuchhaltung.country
   );
-  if (!invoiceSettings.sender_name || !invoiceSettings.sender_street || !invoiceSettings.sender_postal_code || !invoiceSettings.sender_city || !invoiceSettings.sender_country || !invoiceSettings.sender_email) {
-    return { error: "Bitte zuerst die Ausstellerdaten in den Rechnungseinstellungen erfassen." };
-  }
 
   let items: InvoiceItemInput[];
   try {
-    items = parseItems(formData.get("items_json"), currency, taxExempt);
+    items = parseItems(formData.get("items_json"), currency, taxExempt).filter((item) => item.title || item.unitPrice || item.description);
   } catch (error) {
     return { error: error instanceof Error ? error.message : "Positionen sind ungültig." };
   }
 
-  if (!items.length) return { error: "Bitte mindestens eine Rechnungsposition erfassen." };
-  if (items.some((item) => item.quantity <= 0 || item.unitPrice < 0 || !item.title)) {
+  if (items.some((item) => !Number.isFinite(item.quantity) || !Number.isFinite(item.unitPrice) || !Number.isFinite(item.vatRate) || item.quantity <= 0 || item.unitPrice < 0 || item.vatRate < 0 || !item.title)) {
     return { error: "Bitte Positionen mit Titel, Menge > 0 und gültigem Einzelpreis erfassen." };
   }
 
@@ -287,7 +285,12 @@ export async function saveInvoiceDraft(formData: FormData): Promise<ActionResult
   const saveCustomer = formData.get("save_customer") === "true";
   let resolvedCustomerId = customerId;
 
-  if (saveCustomer && !customerId) {
+  if (customerId) {
+    const { data: customer } = await supabase.from("customers").select("id").eq("id", customerId).eq("user_id", user.id).eq("buchhaltung_id", activeBuchhaltung.id).maybeSingle();
+    if (!customer) return { error: "Der Empfänger gehört nicht zur ausgewählten Buchhaltung." };
+  }
+
+  if (saveCustomer && !customerId && customerSnapshot.street && customerSnapshot.postal_code && customerSnapshot.city && customerSnapshot.country && customerSnapshot.email) {
     const { data: existingCustomers } = await supabase
       .from("customers")
       .select("id, company_name, email")
@@ -394,18 +397,19 @@ export async function saveInvoiceDraft(formData: FormData): Promise<ActionResult
         .eq("status", "Entwurf")
         .select("id")
         .single()
-    : await supabase.from("invoices").insert(payload).select("id").single();
+    : await supabase.from("invoices").insert({ ...payload, ...(requestInvoiceId ? { id: requestInvoiceId } : {}) }).select("id").single();
 
-  if (error || !invoice?.id) return { error: "Rechnung konnte nicht gespeichert werden." };
+  if (error || !invoice?.id) return { error: error?.code === "23505" ? "Diese Anfrage wurde bereits gespeichert. Bitte den vorhandenen Entwurf prüfen." : "Rechnung konnte nicht eindeutig gespeichert werden. Bitte den vorhandenen Entwurf prüfen.", invoiceId: invoiceId || requestInvoiceId || undefined, recoveryRequired: true };
 
-  await supabase
+  const { error: deleteError } = await supabase
     .from("invoice_items")
     .delete()
     .eq("invoice_id", invoice.id)
     .eq("user_id", user.id)
     .eq("buchhaltung_id", activeBuchhaltung.id);
 
-  await supabase.from("invoice_items").insert(
+  if (deleteError) return { error: "Positionen konnten nicht gespeichert werden. Bitte den Entwurf prüfen.", invoiceId: invoice.id, recoveryRequired: true };
+  const { error: itemsError } = calculatedItems.length ? await supabase.from("invoice_items").insert(
     calculatedItems.map((item, index) => ({
       invoice_id: invoice.id,
       user_id: user.id,
@@ -422,30 +426,43 @@ export async function saveInvoiceDraft(formData: FormData): Promise<ActionResult
       vat_amount_cents: item.vatAmountCents,
       gross_amount_cents: item.grossAmountCents
     }))
-  );
+  ) : { error: null };
+  if (itemsError) return { error: "Positionen konnten nicht vollständig gespeichert werden. Bitte den Entwurf prüfen.", invoiceId: invoice.id, recoveryRequired: true };
 
   revalidatePath("/rechnungen");
-  return { success: "Rechnung wurde als Entwurf gespeichert.", invoiceId: invoice.id };
+  return { success: "Entwurf gespeichert", invoiceId: invoice.id };
 }
 
 export async function issueInvoice(formData: FormData): Promise<ActionResult> {
   const { supabase, user, activeBuchhaltung, writeError } = await getInvoiceContext(true);
   if (writeError) return { error: writeError };
   if (!activeBuchhaltung) return { error: "Keine Buchhaltung ausgewählt." };
+  if (formData.has("buchhaltung_id") && formData.get("buchhaltung_id") !== activeBuchhaltung.id) return { error: "Die ausgewählte Buchhaltung hat sich geändert. Bitte neu laden." };
 
   const invoiceId = String(formData.get("id") ?? "");
   const { data: draft } = await supabase
     .from("invoices")
-    .select("status, currency, bank_account_id, bank_snapshot, qr_payment_snapshot")
+    .select("status, invoice_number, currency, bank_account_id, bank_snapshot, qr_payment_snapshot, customer_snapshot, sender_snapshot, invoice_items(title, quantity, unit_price_cents, gross_amount_cents), gross_total_cents")
     .eq("id", invoiceId)
     .eq("user_id", user.id)
     .eq("buchhaltung_id", activeBuchhaltung.id)
     .maybeSingle();
   if (!draft) return { error: "Rechnung wurde nicht gefunden." };
+  if (draft.status === "Storniert") return { error: "Stornierte Rechnungen können nicht ausgestellt werden." };
+  // An ambiguous response may be retried without touching any issued snapshot.
+  if (draft.status !== "Entwurf") return draft.invoice_number
+    ? { success: `Rechnung ${draft.invoice_number} wurde ausgestellt.`, invoiceId, invoiceNumber: draft.invoice_number }
+    : { error: "Bitte den aktuellen Rechnungsstatus prüfen." };
+  const customer = draft.customer_snapshot as Record<string, unknown>;
+  const sender = draft.sender_snapshot as Record<string, unknown>;
+  if (["company_name", "street", "postal_code", "city", "country", "email"].some((key) => !customer?.[key])) return { error: "Bitte vollständige Empfängeradresse erfassen." };
+  if (["name", "street", "postal_code", "city", "country", "email"].some((key) => !sender?.[key])) return { error: "Bitte zuerst die Ausstellerdaten in den Rechnungseinstellungen erfassen." };
+  if (!draft.invoice_items?.length || draft.gross_total_cents <= 0) return { error: "Bitte mindestens eine vollständige Rechnungsposition mit positivem Gesamtbetrag erfassen." };
+  const persistedGross = draft.invoice_items.reduce((sum: number, item: { gross_amount_cents: number }) => sum + item.gross_amount_cents, 0);
+  if (persistedGross !== draft.gross_total_cents) return { error: "Die Positionen wurden nicht vollständig gespeichert. Bitte den Entwurf erneut prüfen und speichern." };
   if (draft.status === "Entwurf") {
     const existingBankSnapshot = (draft.bank_snapshot ?? {}) as Record<string, unknown>;
-    const hasBankSnapshot = typeof existingBankSnapshot.account_holder === "string"
-      && typeof existingBankSnapshot.iban === "string";
+    const hasBankSnapshot = Boolean(existingBankSnapshot.account_holder && existingBankSnapshot.iban);
     if (!hasBankSnapshot) {
       const bankAccount = await resolveInvoiceBankAccount({
         supabase,
@@ -454,14 +471,14 @@ export async function issueInvoice(formData: FormData): Promise<ActionResult> {
         requestedBankAccountId: draft.bank_account_id,
         currency: draft.currency as CurrencyCode
       });
-      if (!bankAccount) return { error: "Keine Bankverbindung hinterlegt." };
+      if (!bankAccount?.iban || !bankAccount.account_holder) return { error: "Keine vollständige Bankverbindung hinterlegt." };
       const invoiceSettings = await ensureInvoiceSettings(
         supabase,
         user.id,
         activeBuchhaltung.id,
         activeBuchhaltung.country
       );
-      await supabase
+      const { error: bankError } = await supabase
         .from("invoices")
         .update({
           bank_account_id: bankAccount.id,
@@ -477,11 +494,14 @@ export async function issueInvoice(formData: FormData): Promise<ActionResult> {
         })
         .eq("id", invoiceId)
         .eq("user_id", user.id)
-        .eq("buchhaltung_id", activeBuchhaltung.id);
+        .eq("buchhaltung_id", activeBuchhaltung.id)
+        .eq("status", "Entwurf");
+      if (bankError) return { error: "Die Bankverbindung konnte nicht bestätigt werden. Bitte den Entwurf prüfen." };
     }
   }
   const { data, error } = await supabase.rpc("issue_invoice", { p_invoice_id: invoiceId });
   if (error) return { error: error.message || "Rechnung konnte nicht ausgestellt werden." };
+  if (!data) return { error: "Die Ausstellung konnte nicht bestätigt werden. Bitte den Rechnungsstatus prüfen." };
   if (data) {
     const { data: invoice } = await supabase
       .from("invoices")
@@ -506,7 +526,7 @@ export async function issueInvoice(formData: FormData): Promise<ActionResult> {
 
   revalidatePath("/rechnungen");
   revalidatePath("/dashboard");
-  return { success: `Rechnung ${data} wurde ausgestellt.`, invoiceId };
+  return { success: `Rechnung ${data} wurde ausgestellt.`, invoiceId, invoiceNumber: String(data) };
 }
 
 export async function cancelInvoice(formData: FormData): Promise<ActionResult> {
