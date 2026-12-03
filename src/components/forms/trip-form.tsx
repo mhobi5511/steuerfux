@@ -1,8 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
+import { useFinancialSubmission } from "@/components/forms/use-financial-submission";
 import { deleteTripTemplate, updateTripTemplate, upsertTrip } from "@/app/actions/finance";
 import { ExchangeRateInput } from "@/components/forms/exchange-rate-input";
 import { FormFeedback } from "@/components/forms/form-feedback";
@@ -142,6 +143,7 @@ export function TripForm({
   templates,
   initialTrip = null,
   duplicatePreset = null,
+  initialTemplateId,
   initialReimbursement = null
 }: {
   homeAddress?: string;
@@ -155,26 +157,25 @@ export function TripForm({
   templates: TripTemplate[];
   initialTrip?: Trip | null;
   duplicatePreset?: TripTemplatePreset | null;
+  initialTemplateId?: string;
   initialReimbursement?: Reimbursement | null;
 }) {
   const router = useRouter();
   const formRef = useRef<HTMLFormElement>(null);
-  const [pending, startTransition] = useTransition();
+  const { submit, pending, success, error, recoveryId, resolvePending, setSuccess, setError } = useFinancialSubmission({ kind: "trip", bookId: activeBuchhaltung?.id ?? "", existingId: initialTrip?.id, overview: "/fahrten-reisen", action: upsertTrip });
   const [templatePending, startTemplateTransition] = useTransition();
-  const [success, setSuccess] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const isDuplicate = Boolean(!initialTrip && duplicatePreset);
-  const [showDuplicateNotice, setShowDuplicateNotice] = useState(isDuplicate);
+  const isDuplicate = Boolean(!initialTrip && duplicatePreset && !initialTemplateId);
+  const showDuplicateNotice = isDuplicate;
   const [title, setTitle] = useState(initialTrip?.title ?? duplicatePreset?.title ?? "");
   const [businessReason, setBusinessReason] = useState(
     initialTrip?.business_reason ?? duplicatePreset?.business_reason ?? ""
   );
-  const [startAt, setStartAt] = useState(toDateTimeLocalValue(initialTrip?.start_at));
+  const [startAt, setStartAt] = useState(toDateTimeLocalValue(initialTrip?.start_at ?? new Date().toISOString()));
   const [endAt, setEndAt] = useState(toDateTimeLocalValue(initialTrip?.end_at));
   const [stops, setStops] = useState<Stop[]>(() =>
     initialTrip ? mapTripToStops(initialTrip) : mapPresetToStops(duplicatePreset)
   );
-  const [expandedStopIds, setExpandedStopIds] = useState<Set<string>>(() => new Set());
+  const [expandedStopIds, setExpandedStopIds] = useState<Set<string>>(() => new Set(stops.filter((stop) => !stop.arrival_at || !stop.departure_at || !stop.country).map((stop) => stop.id)));
   const [startPoint, setStartPoint] = useState(
     initialTrip?.start_point ?? duplicatePreset?.start_point ?? homeAddress
   );
@@ -198,7 +199,7 @@ export function TripForm({
       ? mapTripToSegments(initialTrip, homeAddress)
       : mapPresetToSegments(duplicatePreset, homeAddress)
   );
-  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(null);
+  const [activeTemplateId, setActiveTemplateId] = useState<string | null>(initialTemplateId ?? null);
   const [calculatingSegmentId, setCalculatingSegmentId] = useState<string | null>(null);
   const [distanceError, setDistanceError] = useState<string | null>(null);
 
@@ -236,36 +237,6 @@ export function TripForm({
   const startYear = getYearFromDate(startAt);
   const endYear = getYearFromDate(endAt);
   const crossesYear = Boolean(startYear && endYear && startYear !== endYear);
-
-  useEffect(() => {
-    const nextIsDuplicate = Boolean(!initialTrip && duplicatePreset);
-    setTitle(initialTrip?.title ?? duplicatePreset?.title ?? "");
-    setBusinessReason(initialTrip?.business_reason ?? duplicatePreset?.business_reason ?? "");
-    setShowDuplicateNotice(nextIsDuplicate);
-    setStartAt(toDateTimeLocalValue(initialTrip?.start_at));
-    setEndAt(toDateTimeLocalValue(initialTrip?.end_at));
-    const nextStops = initialTrip
-      ? mapTripToStops(initialTrip)
-      : mapPresetToStops(duplicatePreset);
-    setStops(nextStops);
-    setExpandedStopIds(new Set(nextIsDuplicate ? nextStops.map((stop) => stop.id) : []));
-    setStartPoint(initialTrip?.start_point ?? duplicatePreset?.start_point ?? homeAddress);
-    setEndPoint(initialTrip?.end_point ?? duplicatePreset?.end_point ?? homeAddress);
-    setReimbursableToClient(initialTrip?.reimbursable_to_client ? "true" : "false");
-    setReimbursementAmount(
-      initialReimbursement?.original_amount ? String(initialReimbursement.original_amount) : ""
-    );
-    setReimbursementCurrency(initialReimbursement?.currency ?? defaultCurrency);
-    setReimbursementRate(initialReimbursement?.exchange_rate ?? 1);
-    setSegments(
-      initialTrip
-        ? mapTripToSegments(initialTrip, homeAddress)
-        : mapPresetToSegments(duplicatePreset, homeAddress)
-    );
-    setActiveTemplateId(null);
-    setSuccess(null);
-    setError(null);
-  }, [defaultCurrency, duplicatePreset, homeAddress, initialReimbursement, initialTrip]);
 
   function rebuildSegments(nextStart: string, nextEnd: string, nextStops: Stop[]) {
     const labels = [nextStart, ...nextStops.map((stop) => stop.location || "Zwischenstopp"), nextEnd];
@@ -323,27 +294,6 @@ export function TripForm({
       }),
     [businessCountry, endAt, startAt, stops]
   );
-
-  function resetForm() {
-    formRef.current?.reset();
-    setSuccess(null);
-    setError(null);
-    setStartAt("");
-    setEndAt("");
-    setTitle("");
-    setBusinessReason("");
-    setShowDuplicateNotice(false);
-    setStops([]);
-    setExpandedStopIds(new Set());
-    setStartPoint(homeAddress);
-    setEndPoint(homeAddress);
-    setReimbursableToClient("false");
-    setReimbursementAmount("");
-    setReimbursementCurrency(defaultCurrency);
-    setReimbursementRate(1);
-    setSegments(buildDefaultSegments(homeAddress));
-    setActiveTemplateId(null);
-  }
 
   function applyTemplate(template: TripTemplate) {
     const preset = templateToPreset(template);
@@ -455,100 +405,8 @@ export function TripForm({
   }
 
   return (
-    <Card className="space-y-5">
-      <div className="space-y-3">
-        <h2 className="text-lg font-semibold text-slate-950">
-          {isEditing ? "Reise bearbeiten" : "Neue Fahrt / Reise"}
-        </h2>
-        <p className="hidden text-sm leading-6 text-slate-600">
-          Trage deine Reise Schritt für Schritt ein: Start {">"} alle Zwischenstopps {">"} Rückkehr.
-          Die Verpflegungspauschalen werden pro Kalendertag mit Land, Abwesenheit und
-          Mahlzeitenkürzung aufgeschlüsselt.
-        </p>
-      </div>
-
-      {!isEditing ? (
-        <section className="space-y-3 rounded-2xl border border-line bg-white p-4 dark:bg-slate-950">
-          <div>
-            <h3 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">
-              Häufige Fahrten
-            </h3>
-            <p className="mt-1 text-sm text-slate-600">
-              Route auswählen, Datum und Zeiten ergänzen, prüfen und speichern.
-            </p>
-          </div>
-          {templates.length ? (
-            <>
-              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {templates.slice(0, 3).map((template) => {
-                  const kilometers = template.segments.reduce(
-                    (sum, segment) => sum + segment.kilometers,
-                    0
-                  );
-                  const destination = template.stops.at(-1)?.location ?? template.end_point;
-                  return (
-                    <button
-                      key={template.id}
-                      type="button"
-                      onClick={() => applyTemplate(template)}
-                      className="min-h-16 rounded-xl border border-slate-200 px-4 py-3 text-left hover:border-brand-400 hover:bg-brand-50 dark:border-slate-800 dark:hover:bg-slate-900"
-                    >
-                      <span className="block font-medium text-slate-950">{template.name}</span>
-                      <span className="mt-1 block text-xs text-slate-500">
-                        {template.start_point} → {destination} · {kilometers.toFixed(1)} km
-                      </span>
-                      <span className="mt-2 block text-xs font-medium text-brand-700 dark:text-brand-300">
-                        Fahrt erfassen
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              <Field label="Häufige Fahrt verwenden">
-                <Select
-                  value=""
-                  onChange={(event) => {
-                    const template = templates.find((item) => item.id === event.target.value);
-                    if (template) applyTemplate(template);
-                  }}
-                >
-                  <option value="">Vorlage auswählen</option>
-                  {templates.map((template) => (
-                    <option key={template.id} value={template.id}>
-                      {template.name}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-              {activeTemplateId ? (
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    disabled={templatePending}
-                    onClick={updateActiveTemplate}
-                  >
-                    Vorlage mit aktueller Route aktualisieren
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    disabled={templatePending}
-                    onClick={removeActiveTemplate}
-                  >
-                    Vorlage löschen
-                  </Button>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <p className="text-sm text-slate-500">
-              Noch keine Vorlagen. Speichere eine vorhandene Fahrt über „Als Vorlage speichern“.
-            </p>
-          )}
-        </section>
-      ) : null}
-
+    <div className="min-w-0 space-y-6">
+      {!isEditing && templates.length ? <details className="rounded-2xl border border-slate-200 p-4"><summary className="cursor-pointer font-medium text-slate-900">{activeTemplateId ? "Vorlage: " + (templates.find((template) => template.id === activeTemplateId)?.name ?? "Ausgewählt") : "Vorlage verwenden"}</summary><div className="mt-4 space-y-4"><Field label="Gespeicherte Fahrt"><Select value={activeTemplateId ?? ""} onChange={(event) => { const template = templates.find((item) => item.id === event.target.value); if (template) applyTemplate(template); }}><option value="">Vorlage auswählen</option>{templates.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}</Select></Field>{activeTemplateId ? <div className="flex flex-col gap-2 sm:flex-row"><Button type="button" variant="secondary" disabled={templatePending} onClick={updateActiveTemplate}>Vorlage mit aktueller Route aktualisieren</Button><Button type="button" variant="ghost" disabled={templatePending} onClick={removeActiveTemplate}>Vorlage löschen</Button></div> : null}</div></details> : null}
       {showDuplicateNotice ? (
         <p className="rounded-xl bg-blue-50 px-4 py-3 text-sm text-blue-800 dark:bg-blue-950 dark:text-blue-200">
           Wiederverwendbare Routendaten wurden übernommen. Dies ist eine neue, noch nicht
@@ -558,31 +416,16 @@ export function TripForm({
 
       <form
         ref={formRef}
-        action={(formData) =>
-          startTransition(async () => {
-            setError(null);
-            setSuccess(null);
-            const result = await upsertTrip(formData);
-            if (result.success) {
-              if (isEditing) {
-                setSuccess(result.success);
-              } else {
-                resetForm();
-                setSuccess(result.success);
-              }
-            }
-            if (result.error) {
-              setError(result.error);
-            }
-          })
-        }
+        onSubmit={(event) => { event.preventDefault(); void submit(new FormData(event.currentTarget)); }}
+        onInvalidCapture={(event) => { let parent = (event.target as HTMLElement).parentElement; while (parent && parent !== event.currentTarget) { if (parent instanceof HTMLDetailsElement) parent.open = true; parent = parent.parentElement; } }}
         className="space-y-6"
       >
+        <fieldset disabled={pending || Boolean(recoveryId)} className="min-w-0 space-y-8">
         {isEditing ? <input name="id" type="hidden" value={initialTrip?.id} /> : null}
 
-        <div className="space-y-4">
-          <h3 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">
-            Basisdaten
+        <section className="min-w-0 space-y-4 border-b border-slate-200 pb-8">
+          <h3 className="text-xl font-semibold tracking-tight text-slate-950">
+            1. Fahrt
           </h3>
           <div className="grid gap-4 lg:grid-cols-2">
           <Field label="Reisebezeichnung">
@@ -602,7 +445,43 @@ export function TripForm({
               onChange={(event) => setBusinessReason(event.target.value)}
             />
           </Field>
-          <div>
+          <Field label="Startdatum + Startzeit">
+            <Input
+              name="start_at"
+              type="datetime-local"
+              required
+              value={startAt}
+              onChange={(event) => setStartAt(event.target.value)}
+            />
+          </Field>
+          <Field label="Rückkehrdatum + Rückkehrzeit">
+            <Input
+              name="end_at"
+              type="datetime-local"
+              required
+              value={endAt}
+              onChange={(event) => setEndAt(event.target.value)}
+            />
+          </Field>
+          </div>
+        </section>
+
+        <section className="min-w-0 space-y-4 border-b border-slate-200 pb-8">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h3 className="text-xl font-semibold tracking-tight text-slate-950">
+                2. Route
+              </h3>
+              <p className="hidden text-sm text-slate-600">
+                Erfasse pro Stopp Land, Zeitraum, Zweck und bereitgestellte Mahlzeiten.
+              </p>
+            </div>
+            <Button type="button" variant="secondary" onClick={addStop} className="w-full sm:w-auto">
+              Stopp hinzufügen
+            </Button>
+          </div>
+
+          <div className="grid min-w-0 gap-4 lg:grid-cols-2">          <div>
           <Field label="Startpunkt">
             <Input
               name="start_point"
@@ -626,42 +505,7 @@ export function TripForm({
             />
           </Field>
           </div>
-          <Field label="Startdatum + Startzeit">
-            <Input
-              name="start_at"
-              type="datetime-local"
-              required
-              value={startAt}
-              onChange={(event) => setStartAt(event.target.value)}
-            />
-          </Field>
-          <Field label="Rückkehrdatum + Rückkehrzeit">
-            <Input
-              name="end_at"
-              type="datetime-local"
-              required
-              value={endAt}
-              onChange={(event) => setEndAt(event.target.value)}
-            />
-          </Field>
-          </div>
-        </div>
-
-        <div className="space-y-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <h3 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">
-                Route &amp; Zwischenstopps
-              </h3>
-              <p className="hidden text-sm text-slate-600">
-                Erfasse pro Stopp Land, Zeitraum, Zweck und bereitgestellte Mahlzeiten.
-              </p>
-            </div>
-            <Button type="button" variant="secondary" onClick={addStop} className="w-full sm:w-auto">
-              Stopp hinzufügen
-            </Button>
-          </div>
-
+</div>
           <div className="space-y-4">
             {stops.length === 0 ? (
               <div className="hidden rounded-xl border border-dashed border-slate-300 px-4 py-5 text-sm text-slate-500">
@@ -704,9 +548,35 @@ export function TripForm({
                       }}
                     />
                   </Field>
+                  <Field label="Ankunft an diesem Ort (Datum + Uhrzeit)">
+                    <Input
+                      type="datetime-local"
+                      value={stop.arrival_at}
+                      required
+                      onChange={(event) => {
+                        const next = [...stops];
+                        next[index].arrival_at = event.target.value;
+                        setStops(next);
+                      }}
+                    />
+                  </Field>
+                  <Field label="Abfahrt von diesem Ort (Datum + Uhrzeit)">
+                    <Input
+                      type="datetime-local"
+                      value={stop.departure_at}
+                      required
+                      onChange={(event) => {
+                        const next = [...stops];
+                        next[index].departure_at = event.target.value;
+                        setStops(next);
+                      }}
+                    />
+                  </Field>
+                  <details className="lg:col-span-2 rounded-xl border border-slate-200 p-4" open={!stop.country || undefined}><summary className="cursor-pointer text-sm font-medium text-slate-900">Weitere Stoppdetails: Land, Nutzung und Mahlzeiten</summary><div className="mt-4 grid gap-4 lg:grid-cols-2">
                   <Field label="Land">
                     <Select
                       value={stop.country}
+                      required
                       onChange={(event) => {
                         const next = [...stops];
                         next[index].country = event.target.value;
@@ -720,28 +590,6 @@ export function TripForm({
                         </option>
                       ))}
                     </Select>
-                  </Field>
-                  <Field label="Ankunft an diesem Ort (Datum + Uhrzeit)">
-                    <Input
-                      type="datetime-local"
-                      value={stop.arrival_at}
-                      onChange={(event) => {
-                        const next = [...stops];
-                        next[index].arrival_at = event.target.value;
-                        setStops(next);
-                      }}
-                    />
-                  </Field>
-                  <Field label="Abfahrt von diesem Ort (Datum + Uhrzeit)">
-                    <Input
-                      type="datetime-local"
-                      value={stop.departure_at}
-                      onChange={(event) => {
-                        const next = [...stops];
-                        next[index].departure_at = event.target.value;
-                        setStops(next);
-                      }}
-                    />
                   </Field>
                   <Field label="Zweck">
                     <Select
@@ -770,10 +618,6 @@ export function TripForm({
                       }}
                     />
                   </Field>
-                  <details className="rounded-2xl border border-line bg-slate-50 p-4 dark:bg-slate-900 lg:col-span-2">
-                    <summary className="cursor-pointer text-sm font-medium text-slate-900">
-                      Mahlzeiten
-                    </summary>
                     <div className="mt-4 grid gap-4 lg:grid-cols-3">
                       <Field label="Frühstück gestellt?">
                         <Select
@@ -815,17 +659,17 @@ export function TripForm({
                         </Select>
                       </Field>
                     </div>
-                  </details>
+                    </div></details>
                 </div>
               </details>
             ))}
           </div>
-        </div>
+        </section>
 
-        <div className="space-y-4">
+        <section className="min-w-0 space-y-4 border-b border-slate-200 pb-8">
           <div>
-            <h3 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">
-              Kilometer
+            <h3 className="text-xl font-semibold tracking-tight text-slate-950">
+              3. Kilometer
             </h3>
             <p className="hidden text-sm text-slate-600">
               Der Rückweg zum Endpunkt bleibt immer sichtbar und wird separat erfasst.
@@ -835,7 +679,7 @@ export function TripForm({
             {segments.map((segment, index) => (
               <Card
                 key={segment.id}
-                className="grid min-w-0 gap-4 bg-slate-50 dark:bg-slate-900 lg:grid-cols-[1fr_180px_180px]"
+                className="grid min-w-0 gap-4 bg-slate-50 dark:bg-slate-900 lg:grid-cols-[minmax(0,1fr)_9rem_9rem]"
               >
                 <div>
                   <p className="text-sm font-medium text-slate-950">
@@ -843,8 +687,9 @@ export function TripForm({
                   </p>
                   <p className="text-xs text-slate-500">Segment {index + 1}</p>
                 </div>
-                <Input
+                <Field label="Kilometer"><Input
                   type="number"
+                  inputMode="decimal"
                   min="0"
                   step="0.1"
                   value={segment.kilometers}
@@ -853,7 +698,7 @@ export function TripForm({
                     next[index].kilometers = Number(event.target.value);
                     setSegments(next);
                   }}
-                />
+                /></Field>
                 <Button
                   type="button"
                   variant="secondary"
@@ -867,6 +712,7 @@ export function TripForm({
                 >
                   {calculatingSegmentId === segment.id ? "Berechne..." : "Km berechnen"}
                 </Button>
+                <Field label="Nutzung"><Select value={segment.is_business ? "business" : "private"} onChange={(event) => setSegments((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, is_business: event.target.value === "business" } : item))}><option value="business">Geschäftlich</option><option value="private">Privat</option></Select></Field>
               </Card>
             ))}
           </div>
@@ -914,13 +760,14 @@ export function TripForm({
               die jährlichen Kilometersätze korrekt angewendet werden.
             </p>
           ) : null}
-        </div>
+        </section>
 
         <details className="rounded-2xl border border-line bg-slate-50 p-4 dark:bg-slate-900">
           <summary className="cursor-pointer text-sm font-medium text-slate-900">
-            Verpflegung
+            4. Reise- und Verpflegungskosten
           </summary>
-          <div className="mt-4 overflow-x-auto rounded-2xl border border-line">
+          <div className="mt-4 grid gap-3 md:hidden">{perDiemPreview.breakdown.map((day) => <div key={day.date} className="rounded-xl bg-white p-4 text-sm text-slate-700"><p className="font-semibold text-slate-950">{day.date} · {day.country}</p><p className="mt-1">{day.absence_hours.toFixed(1)} h · {day.day_type}</p><p className="mt-2">Pauschale: {formatCurrency(day.base_amount, reportingCurrency)}</p><p>Mahlzeitenkürzung: {formatCurrency(day.meal_reduction, reportingCurrency)}</p><p className="font-semibold">Abziehbar: {formatCurrency(day.deductible_amount, reportingCurrency)}</p><p className="mt-2 text-xs text-slate-500">{day.reason}</p></div>)}</div>
+          <div className="mt-4 hidden overflow-x-auto rounded-2xl border border-line md:block">
             <table className="min-w-[760px] text-left text-sm">
               <thead className="bg-slate-50 text-slate-500">
                 <tr>
@@ -1007,6 +854,7 @@ export function TripForm({
                 dateName="start_at"
                 fallbackRate={fallbackRate}
                 defaultRate={reimbursementRate}
+                onRateChange={setReimbursementRate}
                 rateName="reimbursement_exchange_rate"
                 manualName="reimbursement_exchange_rate_manual"
                 label="Wechselkurs für weiterberechenbare Kosten"
@@ -1027,7 +875,10 @@ export function TripForm({
         <input name="stops_json" type="hidden" value={JSON.stringify(stops)} />
         <input name="segments_json" type="hidden" value={JSON.stringify(segments)} />
 
-        <FormFeedback error={error} success={success} />
+        </fieldset>
+        <section className="space-y-4 rounded-2xl bg-slate-100 p-5"><h2 className="text-xl font-semibold text-slate-950">5. Zusammenfassung</h2><p className="break-words text-sm text-slate-600">{[startPoint, ...stops.map((stop) => stop.location), endPoint].join(" → ")}</p><dl className="grid gap-4 text-sm sm:grid-cols-2"><div><dt className="text-slate-500">Geschäftliche Kilometer</dt><dd className="mt-1 font-semibold text-slate-950">{mileageTotals.businessKm.toFixed(1)} km</dd></div><div><dt className="text-slate-500">Kilometersatz</dt><dd className="mt-1 text-slate-950">{mileagePreview ? formatCurrency(mileagePreview.rate, mileagePreview.currency) + " / km" : "Nicht konfiguriert"}</dd></div><div><dt className="text-slate-500">Dauer</dt><dd className="mt-1 text-slate-950">{startAt && endAt && new Date(endAt) >= new Date(startAt) ? ((new Date(endAt).getTime() - new Date(startAt).getTime()) / 3600000).toLocaleString("de-DE", { maximumFractionDigits: 1 }) + " Stunden" : "Bitte Zeiten ergänzen"}</dd></div><div><dt className="text-slate-500">Abziehbarer Gesamtbetrag</dt><dd className="mt-1 break-words text-xl font-semibold text-slate-950">{formatCurrency(mileageTotals.drivingDeduction + perDiemPreview.total + Number(initialTrip?.total_travel_expenses_reporting ?? 0), reportingCurrency)}</dd></div></dl><p className="text-xs text-slate-500">Enthält Fahrtaufwand, Verpflegung und gegebenenfalls gespeicherte Reisekosten.</p></section>
+        <div aria-live="polite"><FormFeedback error={error} success={success} /></div>
+        {recoveryId ? <div className="space-y-3 rounded-xl bg-amber-50 p-4 text-sm text-amber-700"><Button type="button" variant="secondary" disabled={pending} onClick={() => void resolvePending()}>Speicherstatus prüfen</Button><p>Prüfe zuerst den Status in der Übersicht. Diese Fahrt wird nicht nochmals angelegt.</p><Link href="/fahrten-reisen?month=all" className="inline-flex min-h-12 items-center font-semibold underline">Gespeicherte Fahrten prüfen</Link></div> : null}
 
         <div className="flex flex-col-reverse justify-end gap-3 sm:flex-row">
           {isEditing ? (
@@ -1037,13 +888,13 @@ export function TripForm({
           ) : null}
           <Button
             type="submit"
-            disabled={pending || !mileagePreview || crossesYear}
+            disabled={pending || Boolean(recoveryId) || !mileagePreview || crossesYear}
             className="w-full sm:w-auto"
           >
-            {pending ? "Speichern..." : isEditing ? "Reise aktualisieren" : "Reise speichern"}
+            {pending ? "Fahrt wird gespeichert …" : isEditing ? "Fahrt aktualisieren" : "Fahrt speichern"}
           </Button>
         </div>
       </form>
-    </Card>
+    </div>
   );
 }

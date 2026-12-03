@@ -1,21 +1,23 @@
 "use client";
 
-import { useMemo, useRef, useState, useTransition } from "react";
+import { useMemo, useRef, useState } from "react";
+import Link from "next/link";
+import { useFinancialSubmission } from "@/components/forms/use-financial-submission";
 import { upsertExpense } from "@/app/actions/finance";
 import { ExchangeRateInput } from "@/components/forms/exchange-rate-input";
 import { FormFeedback } from "@/components/forms/form-feedback";
 import { MoneyPreview } from "@/components/forms/money-preview";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { getDepreciationSuggestion } from "@/lib/depreciation";
 import type { BusinessCountry, CurrencyCode, ReportingCurrency, TaxMode } from "@/lib/db-types";
-import { toLocalDateInputValue } from "@/lib/utils";
+import { formatCurrency, toLocalDateInputValue } from "@/lib/utils";
 
 export function ExpenseForm({
+  bookId,
   fallbackRate,
   reportingCurrency,
   defaultCurrency,
@@ -23,6 +25,7 @@ export function ExpenseForm({
   businessCountry,
   showAdvisorDetails = false
 }: {
+  bookId: string;
   fallbackRate: number;
   reportingCurrency: ReportingCurrency;
   defaultCurrency: CurrencyCode;
@@ -31,9 +34,7 @@ export function ExpenseForm({
   showAdvisorDetails?: boolean;
 }) {
   const formRef = useRef<HTMLFormElement>(null);
-  const [pending, startTransition] = useTransition();
-  const [success, setSuccess] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { submit, pending, success, error, recoveryId, resolvePending } = useFinancialSubmission({ kind: "expense", bookId, overview: "/ausgaben", action: upsertExpense });
   const [amount, setAmount] = useState(0);
   const [currency, setCurrency] = useState<CurrencyCode>(defaultCurrency);
   const [rate, setRate] = useState(1);
@@ -48,6 +49,7 @@ export function ExpenseForm({
     useState<CurrencyCode>(defaultCurrency);
   const [clientShareFixedRate, setClientShareFixedRate] = useState(1);
   const [receiptName, setReceiptName] = useState("");
+  const [selectedReceipt, setSelectedReceipt] = useState<File | null>(null);
 
   const preview = useMemo(() => {
     const amountReporting =
@@ -95,50 +97,15 @@ export function ExpenseForm({
     [businessCountry, preview.amountReporting, category]
   );
 
-  function resetForm() {
-    formRef.current?.reset();
-    setAmount(0);
-    setCurrency(defaultCurrency);
-    setRate(1);
-    setDeductiblePercentage(100);
-    setCategory("");
-    setIsDepreciable("false");
-    setReimbursableToClient("false");
-    setClientShareMode("fixed");
-    setClientSharePercentage(0);
-    setClientShareFixedAmount(0);
-    setClientShareFixedCurrency(defaultCurrency);
-    setClientShareFixedRate(1);
-    setReceiptName("");
-  }
-
   return (
-    <Card className="space-y-5">
-      <div className="space-y-1">
-        <h2 className="text-lg font-semibold text-slate-950">Neue Ausgabe</h2>
-        <p className="hidden text-sm text-slate-600">
-          Standardfälle brauchen nur Datum, Beschreibung, Betrag und Währung. Alles Weitere ist optional.
-        </p>
-      </div>
-
+    <div className="min-w-0">
       <form
         ref={formRef}
-        action={(formData) =>
-          startTransition(async () => {
-            setError(null);
-            setSuccess(null);
-            const result = await upsertExpense(formData);
-            if (result.success) {
-              resetForm();
-              setSuccess(result.success);
-            }
-            if (result.error) {
-              setError(result.error);
-            }
-          })
-        }
-        className="grid gap-4 lg:grid-cols-2"
+        onSubmit={(event) => { event.preventDefault(); const data = new FormData(event.currentTarget); if (selectedReceipt) data.set("receipt_file", selectedReceipt); void submit(data); }}
+        className="grid min-w-0 gap-6"
       >
+        <fieldset disabled={pending || Boolean(recoveryId)} className="grid min-w-0 gap-5 lg:grid-cols-2">
+        <div className="lg:col-span-2"><p className="text-xs font-semibold uppercase tracking-widest text-brand-700">Schritt 1</p><h2 className="mt-1 text-xl font-semibold text-slate-950">Basisdaten</h2></div>
         <Field label="Zahlungsdatum">
           <Input name="payment_date" type="date" required defaultValue={toLocalDateInputValue()} />
         </Field>
@@ -148,14 +115,18 @@ export function ExpenseForm({
         <Field label="Kategorie">
           <Input
             name="category"
+            list="expense-categories"
             placeholder="z. B. Technik, Software, Reise"
             onChange={(event) => setCategory(event.target.value)}
           />
         </Field>
-        <Field label="Originalbetrag">
+        <datalist id="expense-categories">{["Allgemein", "Technik", "Software", "Reise", "Büro", "Bewirtung"].map((value) => <option key={value} value={value} />)}</datalist>
+        <Field label="Betrag">
           <Input
             name="original_amount"
             type="number"
+            inputMode="decimal"
+            min="0"
             step="0.01"
             required
             onChange={(event) => setAmount(Number(event.target.value))}
@@ -171,20 +142,10 @@ export function ExpenseForm({
             <option value="CHF">CHF</option>
           </Select>
         </Field>
-        <Field label="Beleg" hint="PDF oder Foto direkt auswählen; auf Mobilgeräten kann die Kamera geöffnet werden.">
-          <Input
-            name="receipt_file"
-            type="file"
-            accept="application/pdf,image/jpeg,image/png,image/heic,image/heif,.heic,.heif"
-            capture="environment"
-            onChange={(event) => setReceiptName(event.target.files?.[0]?.name ?? "")}
-          />
-          <input name="receipt_available" type="hidden" value={receiptName ? "true" : "false"} />
-          <p className="mt-1 text-xs text-slate-500">
-            {receiptName ? `Ausgewählt: ${receiptName}` : "Foto / Beleg hochladen"}
-          </p>
-        </Field>
-
+        <section className="lg:col-span-2 space-y-4 border-t border-slate-200 pt-6"><div><p className="text-xs font-semibold uppercase tracking-widest text-brand-700">Schritt 2</p><h2 className="mt-1 text-xl font-semibold text-slate-950">Beleg</h2></div>
+        <Field label="Foto oder Datei auswählen" hint="PDF, JPEG, PNG oder HEIC; höchstens 6 MB."><Input name="receipt_file" type="file" accept="application/pdf,image/jpeg,image/png,image/heic,image/heif,.heic,.heif" onChange={(event) => { const file = event.target.files?.[0] ?? null; setSelectedReceipt(file); setReceiptName(file?.name ?? ""); }} /></Field>
+        <label className="inline-flex min-h-12 cursor-pointer items-center rounded-xl bg-slate-100 px-4 py-3 text-sm font-medium text-slate-900 focus-within:ring-2 focus-within:ring-brand-500">Foto aufnehmen<input type="file" accept="image/jpeg,image/png,image/heic,image/heif" capture="environment" className="sr-only" onChange={(event) => { const file = event.target.files?.[0] ?? null; if (file) { setSelectedReceipt(file); setReceiptName(file.name); } }} /></label>
+        <input name="receipt_available" type="hidden" value={receiptName ? "true" : "false"} /><p className="break-words text-sm text-slate-600">{receiptName ? "Ausgewählt: " + receiptName : "Optional: Beleg jetzt hinzufügen oder später nachreichen."}</p></section>
         {currency !== reportingCurrency ? (
           <div
             className="lg:col-span-2"
@@ -199,6 +160,7 @@ export function ExpenseForm({
             <ExchangeRateInput
               dateName="payment_date"
               fallbackRate={fallbackRate}
+              onRateChange={setRate}
               label={`Wechselkurs für ${currency} -> ${reportingCurrency}`}
             />
           </div>
@@ -213,7 +175,7 @@ export function ExpenseForm({
 
         <details className="lg:col-span-2 rounded-2xl border border-line bg-slate-50 p-4 dark:bg-slate-900">
           <summary className="cursor-pointer text-sm font-medium text-slate-900">
-            Mehr Optionen
+            Weitere Optionen
           </summary>
           <div className="mt-4 grid gap-4 lg:grid-cols-2">
             <Field label="Steuerlich absetzbar?">
@@ -234,7 +196,7 @@ export function ExpenseForm({
                 type="number"
                 min="0"
                 max="100"
-                defaultValue={100}
+                value={deductiblePercentage}
                 onChange={(event) => setDeductiblePercentage(Number(event.target.value))}
               />
             </Field>
@@ -341,6 +303,7 @@ export function ExpenseForm({
                 manualName="client_share_fixed_exchange_rate_manual"
                 fallbackRate={fallbackRate}
                 defaultRate={clientShareFixedRate}
+                onRateChange={setClientShareFixedRate}
                 label={`Wechselkurs für Kundenbeteiligung (${clientShareFixedCurrency} -> ${reportingCurrency})`}
                 hint="Nur nötig, wenn der feste Kundenanteil in einer Fremdwährung erfasst wird."
               />
@@ -391,6 +354,7 @@ export function ExpenseForm({
           </div>
         </details>
 
+        {!showAdvisorDetails ? <section className="lg:col-span-2 space-y-3 rounded-2xl bg-slate-100 p-5"><h2 className="text-xl font-semibold text-slate-950">Zusammenfassung</h2><p className="break-words text-2xl font-semibold text-slate-950">{formatCurrency(amount, currency)}</p><p className="text-sm text-slate-600">{category || "Allgemein"} · {receiptName ? "Beleg ausgewählt" : "Ohne Beleg"}</p><p className="text-xs leading-5 text-slate-500">Die Ausgabe wird erst nach bestätigter Speicherung in der Übersicht angezeigt.</p></section> : null}
         {showAdvisorDetails ? (
         <div className="grid gap-4 lg:col-span-2 lg:grid-cols-2">
           <MoneyPreview
@@ -420,16 +384,18 @@ export function ExpenseForm({
         </div>
         ) : null}
 
-        <div className="lg:col-span-2">
+        </fieldset>
+        <div aria-live="polite">
           <FormFeedback error={error} success={success} />
         </div>
 
-        <div className="lg:col-span-2 flex justify-end">
-          <Button type="submit" disabled={pending}>
-            {pending ? "Speichern..." : "Ausgabe speichern"}
+        {recoveryId ? <div className="space-y-3 rounded-xl bg-amber-50 p-4 text-sm text-amber-700"><Button type="button" variant="secondary" disabled={pending} onClick={() => void resolvePending()}>Speicherstatus prüfen</Button><p>Prüfe die gespeicherte Ausgabe, bevor du weiterarbeitest. Deine Eingaben bleiben hier erhalten.</p><Link href={`/ausgaben/${recoveryId}`} className="inline-flex min-h-12 items-center font-semibold underline">Gespeicherte Ausgabe und Beleg prüfen</Link><Link href="/ausgaben?month=all" className="block font-semibold underline">Zur Ausgabenübersicht</Link></div> : null}
+        <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
+          <Button type="submit" disabled={pending || Boolean(recoveryId)}>
+            {pending ? (receiptName ? "Ausgabe und Beleg werden gespeichert …" : "Ausgabe wird gespeichert …") : "Ausgabe speichern"}
           </Button>
         </div>
       </form>
-    </Card>
+    </div>
   );
 }

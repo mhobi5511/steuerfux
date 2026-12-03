@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { login, register } from "@/app/actions/auth";
 import { Eye, EyeOff } from "lucide-react";
 
-export function AuthForm({ mode }: { mode: "login" | "register" }) {
+export function AuthForm({ mode, returnTo = "/dashboard" }: { mode: "login" | "register"; returnTo?: string }) {
   const [pending, startTransition] = useTransition();
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -44,6 +44,7 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
         }
         className="space-y-4"
       >
+        <input name="returnTo" type="hidden" value={returnTo} />
         <Field label="E-Mail">
           <Input name="email" type="email" autoComplete="email" required placeholder="name@beispiel.de" />
         </Field>

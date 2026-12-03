@@ -225,6 +225,26 @@ test("real PostgreSQL transactions: additive migration, payment pairs, RLS and h
       await db.exec("reset role");
     });
 
+    await t.test("stable expense/trip request IDs reject retries without creating or rewriting another record", async () => {
+      const book = randomUUID(), expenseId = randomUUID(), tripId = randomUUID();
+      await db.query("insert into public.buchhaltungen(id,user_id,name,country,reporting_currency,start_date) values($1,$2,'Mobile test','Schweiz','CHF','2026-01-01')", [book, user]);
+      const saveExpense = (targetBook = book) => db.query(`insert into public.expenses(id,user_id,buchhaltung_id,expense_date,payment_date,category,description,original_amount,currency,tax_mode,reporting_currency)
+        values($1,$2,$3,'2026-12-03','2026-12-03','Reise','Parkticket',12.50,'CHF','BRUTTO','CHF')`, [expenseId, user, targetBook]);
+      const saveTrip = (targetBook = book) => db.query(`insert into public.trips(id,user_id,buchhaltung_id,title,business_reason,start_point,start_at,end_point,end_at,reporting_currency)
+        values($1,$2,$3,'Probe','Probe','Zuhause','2026-12-03T17:00:00Z','Zuhause','2026-12-03T21:00:00Z','CHF')`, [tripId, user, targetBook]);
+      await saveExpense(); await saveTrip();
+      const expenseBefore = (await db.query("select * from public.expenses where id=$1", [expenseId])).rows;
+      const tripBefore = (await db.query("select * from public.trips where id=$1", [tripId])).rows;
+      await assert.rejects(saveExpense(), /duplicate key/);
+      await assert.rejects(saveTrip(), /duplicate key/);
+      await assert.rejects(saveExpense(de), /duplicate key/);
+      await assert.rejects(saveTrip(de), /duplicate key/);
+      assert.deepEqual((await db.query("select * from public.expenses where id=$1", [expenseId])).rows, expenseBefore);
+      assert.deepEqual((await db.query("select * from public.trips where id=$1", [tripId])).rows, tripBefore);
+      assert.equal((await db.query("select id from public.expenses where id=$1", [expenseId])).rows.length, 1);
+      assert.equal((await db.query("select id from public.trips where id=$1", [tripId])).rows.length, 1);
+    });
+
     await t.test("an unambiguous legacy open income is retained beside the new payment income", async () => {
       const invoice = await createInvoice();
       const historical = randomUUID();

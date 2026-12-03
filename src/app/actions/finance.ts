@@ -2,6 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
+import { z } from "zod";
 import { requireUser } from "@/lib/auth";
 import {
   applyBuchhaltungSettings,
@@ -45,7 +46,7 @@ import type {
   Trip
 } from "@/lib/db-types";
 
-type ActionResult = { success?: string; error?: string };
+type ActionResult = { success?: string; error?: string; recordId?: string; recoveryRequired?: boolean };
 
 const receiptMaxBytes = 6 * 1024 * 1024;
 const allowedReceiptMimeTypes = new Set([
@@ -466,9 +467,83 @@ export async function deleteIncome(formData: FormData) {
   revalidatePath("/bank-gebuehren");
 }
 
+async function uploadExpenseReceipt(supabase: Awaited<ReturnType<typeof getActionContext>>["supabase"], user: { id: string }, buchhaltungId: string, expenseId: string, receiptFile: File | null) {
+  let receiptUploadFailed = false;
+  if (receiptFile) {
+    const safeName = receiptFile.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const storagePath = `${user.id}/${buchhaltungId}/${expenseId}/${crypto.randomUUID()}-${safeName}`;
+    const { error: uploadError } = await supabase.storage
+      .from("receipts")
+      .upload(storagePath, receiptFile, {
+        contentType: receiptFile.type || "application/octet-stream",
+        upsert: false
+      });
+
+    if (uploadError) {
+      console.error("receipt upload error:", uploadError);
+      receiptUploadFailed = true;
+    } else {
+      const { error: receiptError } = await supabase.from("receipts").insert({
+        user_id: user.id,
+        buchhaltung_id: buchhaltungId,
+        expense_id: expenseId,
+        storage_path: storagePath,
+        original_filename: receiptFile.name,
+        mime_type: receiptFile.type || "application/octet-stream",
+        file_size: receiptFile.size
+      });
+      if (receiptError) {
+        console.error("receipt metadata error:", receiptError);
+        receiptUploadFailed = true;
+        // This object was created by this failed action and has no metadata
+        // reference. Removing it cannot affect an existing receipt.
+        await supabase.storage.from("receipts").remove([storagePath]);
+      } else {
+        await supabase
+          .from("expenses")
+          .update({ receipt_available: true })
+          .eq("id", expenseId)
+          .eq("user_id", user.id)
+          .eq("buchhaltung_id", buchhaltungId);
+      }
+    }
+  }
+
+  return receiptUploadFailed;
+}
+
+export async function attachExpenseReceipt(formData: FormData): Promise<ActionResult> {
+  const { supabase, user, activeBuchhaltung, writeError } = await getActionContext(true);
+  if (writeError) return { error: writeError };
+  if (formData.get("buchhaltung_id") !== activeBuchhaltung?.id) return { error: "Die ausgewählte Buchhaltung hat sich geändert. Bitte neu laden." };
+  const id = String(formData.get("id") ?? "");
+  const entry = formData.get("receipt_file");
+  const file = entry instanceof File && entry.size > 0 ? entry : null;
+  const validationError = validateReceiptFile(file);
+  if (validationError || !file) return { error: validationError ?? "Bitte einen Beleg wählen." };
+  const { data: expense } = await supabase.from("expenses").select("id").eq("id", id).eq("user_id", user.id).eq("buchhaltung_id", activeBuchhaltung!.id).maybeSingle();
+  if (!expense) return { error: "Ausgabe wurde nicht gefunden." };
+  const failed = await uploadExpenseReceipt(supabase, user, activeBuchhaltung!.id, id, file);
+  revalidatePath("/ausgaben");
+  return failed ? { error: "Der Beleg konnte nicht hochgeladen werden. Die Ausgabe bleibt gespeichert." } : { success: "Beleg gespeichert", recordId: id };
+}
+
+export async function checkFinancialEntry(formData: FormData): Promise<{ found?: boolean; error?: string }> {
+  const { supabase, user, activeBuchhaltung } = await getActionContext();
+  if (!activeBuchhaltung || formData.get("buchhaltung_id") !== activeBuchhaltung.id) return { error: "Die ausgewählte Buchhaltung hat sich geändert. Bitte neu laden." };
+  const kind = formData.get("kind");
+  const id = String(formData.get("id") ?? "");
+  if (!["expense", "trip"].includes(String(kind)) || !z.string().uuid().safeParse(id).success) return { error: "Ungültige Statusanfrage." };
+  const { data, error } = await supabase.from(kind === "expense" ? "expenses" : "trips").select("id").eq("id", id).eq("user_id", user.id).eq("buchhaltung_id", activeBuchhaltung.id).maybeSingle();
+  return error ? { error: "Der Speicherstatus konnte nicht eindeutig geprüft werden." } : { found: Boolean(data) };
+}
+
 export async function upsertExpense(formData: FormData): Promise<ActionResult> {
   const { supabase, user, settings, activeBuchhaltung, writeError } = await getActionContext(true);
   if (writeError) return { error: writeError };
+  if (formData.has("buchhaltung_id") && formData.get("buchhaltung_id") !== activeBuchhaltung?.id) return { error: "Die ausgewählte Buchhaltung hat sich geändert. Bitte neu laden." };
+  const requestId = String(formData.get("request_record_id") ?? "");
+  if (requestId && !z.string().uuid().safeParse(requestId).success) return { error: "Ungültige Speicheranfrage." };
   const { businessCountry, reportingCurrency } = getReportingContext(settings);
   const receiptEntry = formData.get("receipt_file");
   const receiptFile = receiptEntry instanceof File && receiptEntry.size > 0 ? receiptEntry : null;
@@ -623,11 +698,11 @@ export async function upsertExpense(formData: FormData): Promise<ActionResult> {
         .eq("buchhaltung_id", activeBuchhaltung!.id)
         .select("id")
         .single()
-    : await supabase.from("expenses").insert(payload).select("id").single();
+    : await supabase.from("expenses").insert({ ...payload, ...(requestId ? { id: requestId } : {}) }).select("id").single();
 
   if (error || !data?.id) {
     console.error("upsertExpense error:", error);
-    return { error: "Ausgabe konnte nicht gespeichert werden." };
+    return { error: "Ausgabe konnte nicht eindeutig gespeichert werden. Bitte die Übersicht prüfen.", recordId: expenseId || requestId || undefined, recoveryRequired: true };
   }
 
   if (values.is_depreciable) {
@@ -645,51 +720,13 @@ export async function upsertExpense(formData: FormData): Promise<ActionResult> {
 
   await removeLegacyExpenseReimbursement(supabase, user.id, data.id);
 
-  let receiptUploadFailed = false;
-  if (receiptFile) {
-    const safeName = receiptFile.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const storagePath = `${user.id}/${activeBuchhaltung!.id}/${data.id}/${crypto.randomUUID()}-${safeName}`;
-    const { error: uploadError } = await supabase.storage
-      .from("receipts")
-      .upload(storagePath, receiptFile, {
-        contentType: receiptFile.type || "application/octet-stream",
-        upsert: false
-      });
-
-    if (uploadError) {
-      console.error("receipt upload error:", uploadError);
-      receiptUploadFailed = true;
-    } else {
-      const { error: receiptError } = await supabase.from("receipts").insert({
-        user_id: user.id,
-        buchhaltung_id: activeBuchhaltung!.id,
-        expense_id: data.id,
-        storage_path: storagePath,
-        original_filename: receiptFile.name,
-        mime_type: receiptFile.type || "application/octet-stream",
-        file_size: receiptFile.size
-      });
-      if (receiptError) {
-        console.error("receipt metadata error:", receiptError);
-        receiptUploadFailed = true;
-        // This object was created by this failed action and has no metadata
-        // reference. Removing it cannot affect an existing receipt.
-        await supabase.storage.from("receipts").remove([storagePath]);
-      } else {
-        await supabase
-          .from("expenses")
-          .update({ receipt_available: true })
-          .eq("id", data.id)
-          .eq("user_id", user.id)
-          .eq("buchhaltung_id", activeBuchhaltung!.id);
-      }
-    }
-  }
+  const receiptUploadFailed = await uploadExpenseReceipt(supabase, user, activeBuchhaltung!.id, data.id, receiptFile);
 
   revalidatePath("/dashboard");
   revalidatePath("/ausgaben");
   revalidatePath("/abschreibungen");
   return {
+    recordId: data.id,
     error: receiptUploadFailed
       ? "Ausgabe wurde gespeichert, Beleg konnte jedoch nicht hochgeladen werden."
       : undefined,
@@ -1482,6 +1519,9 @@ export async function createTrip(formData: FormData): Promise<ActionResult> {
 export async function upsertTrip(formData: FormData): Promise<ActionResult> {
   const { supabase, user, settings, activeBuchhaltung, writeError } = await getActionContext(true);
   if (writeError) return { error: writeError };
+  if (formData.has("buchhaltung_id") && formData.get("buchhaltung_id") !== activeBuchhaltung?.id) return { error: "Die ausgewählte Buchhaltung hat sich geändert. Bitte neu laden." };
+  const requestId = String(formData.get("request_record_id") ?? "");
+  if (requestId && !z.string().uuid().safeParse(requestId).success) return { error: "Ungültige Speicheranfrage." };
   const { businessCountry, reportingCurrency } = getReportingContext(settings);
 
   const rawStops = String(formData.get("stops_json") ?? "[]");
@@ -1692,6 +1732,7 @@ export async function upsertTrip(formData: FormData): Promise<ActionResult> {
         .from("trips")
         .insert({
           ...tripPayload,
+          ...(requestId ? { id: requestId } : {}),
           reimbursement_id: null
         })
         .select("id, reimbursement_id")
@@ -1699,14 +1740,15 @@ export async function upsertTrip(formData: FormData): Promise<ActionResult> {
 
   if (error || !tripData) {
     console.error("upsertTrip error:", error);
-    return { error: "Reise konnte nicht gespeichert werden." };
+    return { error: "Fahrt konnte nicht eindeutig gespeichert werden. Bitte die Übersicht prüfen.", recordId: tripId || requestId || undefined, recoveryRequired: true };
   }
 
-  await supabase.from("trip_stops").delete().eq("trip_id", tripData.id).eq("user_id", user.id).eq("buchhaltung_id", activeBuchhaltung!.id);
-  await supabase.from("trip_segments").delete().eq("trip_id", tripData.id).eq("user_id", user.id).eq("buchhaltung_id", activeBuchhaltung!.id);
+  const { error: stopDeleteError } = await supabase.from("trip_stops").delete().eq("trip_id", tripData.id).eq("user_id", user.id).eq("buchhaltung_id", activeBuchhaltung!.id);
+  const { error: segmentDeleteError } = await supabase.from("trip_segments").delete().eq("trip_id", tripData.id).eq("user_id", user.id).eq("buchhaltung_id", activeBuchhaltung!.id);
 
+  if (stopDeleteError || segmentDeleteError) return { error: "Die Route konnte nicht vollständig gespeichert werden. Bitte die Fahrt prüfen.", recordId: tripData.id, recoveryRequired: true };
   if (stops.length) {
-    await supabase.from("trip_stops").insert(
+    const { error: stopsError } = await supabase.from("trip_stops").insert(
       stops.map((stop, index) => ({
         user_id: user.id,
         buchhaltung_id: activeBuchhaltung!.id,
@@ -1723,10 +1765,11 @@ export async function upsertTrip(formData: FormData): Promise<ActionResult> {
         note: stop.note ? String(stop.note) : null
       }))
     );
+    if (stopsError) return { error: "Die Stopps konnten nicht vollständig gespeichert werden.", recordId: tripData.id, recoveryRequired: true };
   }
 
   if (segments.length) {
-    await supabase.from("trip_segments").insert(
+    const { error: segmentsError } = await supabase.from("trip_segments").insert(
       segments.map((segment, index) => {
         const kilometers = toNumber(String(segment.kilometers ?? "0"), 0);
         return {
@@ -1750,6 +1793,7 @@ export async function upsertTrip(formData: FormData): Promise<ActionResult> {
         };
       })
     );
+    if (segmentsError) return { error: "Die Kilometer konnten nicht vollständig gespeichert werden.", recordId: tripData.id, recoveryRequired: true };
   }
 
   if (reimbursableToClient && reimbursementAmountOriginal > 0) {
@@ -1809,7 +1853,7 @@ export async function upsertTrip(formData: FormData): Promise<ActionResult> {
   revalidatePath("/fahrten-reisen");
   revalidatePath("/dashboard");
   revalidatePath("/zuschuesse");
-  return { success: tripId ? "Reise erfolgreich aktualisiert." : "Reise erfolgreich gespeichert." };
+  return { success: tripId ? "Fahrt aktualisiert" : "Fahrt gespeichert", recordId: tripData.id };
 }
 
 export async function deleteTrip(formData: FormData) {

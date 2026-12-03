@@ -136,3 +136,19 @@ body {
 .dark .shadow-panel {
   box-shadow: 0 18px 40px -26px rgba(2, 6, 23, 0.9);
 }
+
+.mobile-bottom-nav {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+.application-shell {
+  padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+  padding-bottom: calc(5.5rem + env(safe-area-inset-bottom, 0px));
+  padding-left: max(0.75rem, env(safe-area-inset-left, 0px));
+  padding-right: max(0.75rem, env(safe-area-inset-right, 0px));
+}
+@media (min-width: 1024px) { .application-shell { padding: 1.5rem 1rem; } }
+input[type="date"], input[type="datetime-local"] { width: 100%; min-width: 0; }
+button, a, input, select, textarea, summary { -webkit-tap-highlight-color: transparent; }
+html { scroll-padding-bottom: calc(6rem + env(safe-area-inset-bottom, 0px)); }

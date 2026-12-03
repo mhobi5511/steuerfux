@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -12,7 +12,8 @@ export function ExchangeRateInput({
   fallbackRate,
   defaultRate = 1,
   label = "Wechselkurs CHF -> EUR",
-  hint
+  hint,
+  onRateChange
 }: {
   dateName: string;
   rateName?: string;
@@ -21,11 +22,13 @@ export function ExchangeRateInput({
   defaultRate?: number;
   label?: string;
   hint?: string;
+  onRateChange?: (rate: number) => void;
 }) {
   const [rate, setRate] = useState(defaultRate);
   const [warning, setWarning] = useState<string | null>(null);
   const [manual, setManual] = useState(defaultRate !== 1);
   const [pending, startTransition] = useTransition();
+  useEffect(() => { onRateChange?.(rate); }, [rate, onRateChange]);
 
   async function loadRate() {
     const input = document.querySelector<HTMLInputElement>(`input[name="${dateName}"]`);
